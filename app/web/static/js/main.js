@@ -1,6 +1,6 @@
 // Application entry point: tab navigation, global event delegation, lifecycle hooks, and boot.
 
-import { state, hooks, TABS, showToast, copyText, setSseState } from './state.js';
+import { state, hooks, TABS, showToast, copyText, setSseState, updateSegThumb, flashButton } from './state.js';
 import {
   fetchAuthStatus,
   openAuthModal,
@@ -26,6 +26,7 @@ import {
   updateYamlDirtyState,
   loadPresets,
   validatePresetSlug,
+  autoSlugFromName,
   openPresetModal,
   closePresetModal,
   submitPresetForm,
@@ -42,23 +43,44 @@ import {
   toggleTerminalFullscreen,
   closeTerminal,
 } from './terminal.js';
-import { renderIntegrationSnippets } from './integrations.js';
+import { renderIntegrationSnippets, setSnippetTab, copyActiveSnippet } from './integrations.js';
 import { loadHistory, exportHistoryCsv } from './history.js';
+import { initDetail, refreshDetail, syncRoute } from './detail.js';
 
 let historyFilterTimer = null;
 
-/** Switch visible dashboard tab and refresh tab-specific data when needed. */
+/** Switch visible tab, refresh tab-specific data, and animate the view in. */
 export function switchTab(tab) {
+  if (!TABS.includes(tab)) return;
+  const changed = state.currentTab !== tab;
+  const dir = TABS.indexOf(tab) >= TABS.indexOf(state.currentTab) ? 'fwd' : 'back';
   state.currentTab = tab;
+  document.querySelector('.cm-tabbar')?.style.setProperty('--tab-i', String(TABS.indexOf(tab)));
   for (const name of TABS) {
     const panel = document.getElementById(`tab-${name}`);
-    const btn = document.getElementById(`tab-btn-${name}`);
-    if (panel) panel.classList.toggle('hidden', name !== tab);
-    if (btn) btn.dataset.active = name === tab ? 'true' : 'false';
+    if (panel) {
+      const wasHidden = panel.classList.contains('hidden');
+      panel.classList.toggle('hidden', name !== tab);
+      if (name === tab && (wasHidden || changed)) {
+        // Restart the entry animation (direction follows tab order).
+        panel.dataset.dir = dir;
+        panel.style.animation = 'none';
+        void panel.offsetWidth;
+        panel.style.animation = '';
+      }
+    }
+    for (const btn of document.querySelectorAll(`[data-action="switch-tab"][data-tab="${name}"]`)) {
+      btn.dataset.active = name === tab ? 'true' : 'false';
+    }
   }
+  updateSegThumb(document.getElementById('main-tabs'));
+  if (changed) window.scrollTo({ top: 0, behavior: 'smooth' });
   if (tab === 'history') loadHistory().catch((e) => showToast(e.message, true));
   if (tab === 'presets') loadPresets().catch((e) => showToast(e.message, true));
-  if (tab === 'integrations') renderIntegrationSnippets();
+  if (tab === 'integrations') {
+    renderIntegrationSnippets();
+    requestAnimationFrame(() => updateSegThumb(document.getElementById('snippet-tabs')));
+  }
 }
 
 function registerEventDelegation() {
@@ -154,13 +176,16 @@ function registerEventDelegation() {
         touchSession(target.dataset.session);
         break;
       case 'copy-endpoint':
-        copyText(target.dataset.endpoint || '');
+        copyText(target.dataset.endpoint || '', 'endereço da API');
+        flashButton(target);
         break;
-      case 'copy-target': {
-        const pre = document.getElementById(target.dataset.target);
-        if (pre) copyText(pre.textContent || '', 'snippet');
+      case 'snippet-tab':
+        setSnippetTab(target.dataset.snippet);
         break;
-      }
+      case 'copy-snippet':
+        copyActiveSnippet();
+        flashButton(target);
+        break;
       default:
         break;
     }
@@ -183,7 +208,10 @@ function registerEventDelegation() {
     const target = ev.target;
     if (target.id === 'yaml-textarea') {
       updateYamlDirtyState();
+    } else if (target.id === 'pf-name') {
+      autoSlugFromName(target.value);
     } else if (target.id === 'pf-id' && !target.disabled) {
+      target.dataset.touched = target.value ? '1' : '';
       validatePresetSlug(target.value);
     } else if (target.id === 'integrations-base-url') {
       renderIntegrationSnippets();
@@ -203,8 +231,12 @@ function registerEventDelegation() {
     }
   });
 
-  // Ctrl+S / Cmd+S to save YAML when YAML editor is open; Esc NEVER closes terminal modal
+  // Ctrl+S / Cmd+S saves YAML when the editor is open; Esc closes dialogs (never the terminal).
   document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      const presetModal = document.getElementById('preset-modal');
+      if (presetModal && !presetModal.classList.contains('hidden')) closePresetModal();
+    }
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
       const yamlPanel = document.getElementById('presets-yaml-panel');
       if (state.currentTab === 'presets' && yamlPanel && !yamlPanel.classList.contains('hidden')) {
@@ -237,8 +269,11 @@ export async function init() {
 
   closeAuthModal();
   fetchOverview().catch(() => {});
-  loadPresets().catch(() => {});
+  loadPresets()
+    .then(() => refreshDetail())
+    .catch(() => {});
   connectSSE();
+  syncRoute();
 }
 
 hooks.onAuthSuccess = init;
@@ -250,6 +285,52 @@ hooks.onColabAuthVerified = () => {
   fetchOverview().catch(() => {});
 };
 
+function setupAmbientMotion() {
+  const header = document.querySelector('.cm-header');
+  let ticking = false;
+  window.addEventListener(
+    'scroll',
+    () => {
+      if (ticking) return;
+      ticking = true;
+      requestAnimationFrame(() => {
+        header?.setAttribute('data-scrolled', window.scrollY > 4 ? 'true' : 'false');
+        ticking = false;
+      });
+    },
+    { passive: true }
+  );
+
+  // Spotlight on preset cards: only CSS variables change, and only while hovering.
+  let frame = 0;
+  document.addEventListener(
+    'pointermove',
+    (ev) => {
+      const card = ev.target.closest?.('.cm-preset');
+      if (!card || frame) return;
+      frame = requestAnimationFrame(() => {
+        const r = card.getBoundingClientRect();
+        card.style.setProperty('--mx', `${ev.clientX - r.left}px`);
+        card.style.setProperty('--my', `${ev.clientY - r.top}px`);
+        frame = 0;
+      });
+    },
+    { passive: true }
+  );
+}
+
+function syncThumbs() {
+  updateSegThumb(document.getElementById('main-tabs'));
+  updateSegThumb(document.getElementById('snippet-tabs'));
+}
+
 registerEventDelegation();
+setupAmbientMotion();
+initDetail();
+hooks.onOverview = refreshDetail;
+window.addEventListener('resize', syncThumbs);
+window.addEventListener('load', syncThumbs);
+document.fonts?.ready.then(syncThumbs);
+requestAnimationFrame(syncThumbs);
 init();
 setInterval(tickLiveTimers, 1000);

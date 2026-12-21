@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import os
@@ -261,6 +262,54 @@ class ColabClient(Protocol):
 
     def classify_auth_status(self, usage: UsageSnapshot) -> dict[str, Any]: ...
 
+    async def list_files(
+        self, session_name: str, remote_path: str, *, timeout: float = 30.0
+    ) -> list[dict[str, Any]]: ...
+
+    async def upload_file(
+        self,
+        session_name: str,
+        local_path: str,
+        remote_path: str,
+        *,
+        timeout: float = 600.0,
+    ) -> tuple[int, str, str]: ...
+
+    async def download_file(
+        self,
+        session_name: str,
+        remote_path: str,
+        local_path: str,
+        *,
+        timeout: float = 600.0,
+    ) -> tuple[int, str, str]: ...
+
+
+_LIST_FILES_CODE = """
+import json, os
+path = {path!r}
+try:
+    out = []
+    for e in os.scandir(path):
+        try:
+            st = e.stat()
+            out.append({{"name": e.name, "is_dir": e.is_dir(), "size": st.st_size,
+                        "mtime": st.st_mtime}})
+        except OSError:
+            continue
+    out.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
+    print("CM_FILES:" + json.dumps(out))
+except Exception as exc:
+    print("CM_ERROR:" + str(exc))
+"""
+
+
+_READ_B64_CODE = """
+import base64
+with open({path!r}, "rb") as f:
+    print("CM_B64:" + base64.b64encode(f.read()).decode())
+"""
+
 
 class CliColabClient:
     """ColabClient backed by the `colab` CLI and OpenSSH."""
@@ -406,6 +455,73 @@ class CliColabClient:
         return await self.runner.run(
             [self.colab_bin, *self._auth_args(), "exec", "-s", session_name],
             stdin_text=code,
+            timeout=timeout,
+        )
+
+    async def list_files(
+        self, session_name: str, remote_path: str, *, timeout: float = 30.0
+    ) -> list[dict[str, Any]]:
+        rc, out, err = await self.exec_python(
+            session_name, _LIST_FILES_CODE.format(path=remote_path), timeout=timeout
+        )
+        if rc != 0:
+            raise ColabCliError(err.strip() or out.strip() or "Falha ao listar arquivos.")
+        for line in out.splitlines():
+            if line.startswith("CM_ERROR:"):
+                raise ColabCliError(line.removeprefix("CM_ERROR:").strip())
+            if line.startswith("CM_FILES:"):
+                items = json.loads(line.removeprefix("CM_FILES:"))
+                return [dict(i) for i in items]
+        raise ColabCliError("Resposta inesperada ao listar arquivos.")
+
+    async def upload_file(
+        self,
+        session_name: str,
+        local_path: str,
+        remote_path: str,
+        *,
+        timeout: float = 600.0,
+    ) -> tuple[int, str, str]:
+        return await self.runner.run(
+            [
+                self.colab_bin,
+                *self._auth_args(),
+                "upload",
+                "-s",
+                session_name,
+                local_path,
+                remote_path,
+            ],
+            timeout=timeout,
+        )
+
+    async def download_file(
+        self,
+        session_name: str,
+        remote_path: str,
+        local_path: str,
+        *,
+        timeout: float = 600.0,
+    ) -> tuple[int, str, str]:
+        if remote_path.lower().endswith(".py"):
+            # `colab download` converts .py files into Jupyter notebooks; read the bytes directly.
+            code = _READ_B64_CODE.format(path=remote_path)
+            rc, out, err = await self.exec_python(session_name, code, timeout=timeout)
+            for line in out.splitlines():
+                if line.startswith("CM_B64:"):
+                    Path(local_path).write_bytes(base64.b64decode(line.removeprefix("CM_B64:")))
+                    return 0, "ok", ""
+            return (rc or 1), out, err or "Falha ao ler o arquivo."
+        return await self.runner.run(
+            [
+                self.colab_bin,
+                *self._auth_args(),
+                "download",
+                "-s",
+                session_name,
+                remote_path,
+                local_path,
+            ],
             timeout=timeout,
         )
 
